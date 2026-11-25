@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 # ==============================================================================
-# Incremental VPN server bootstrap for Ubuntu 22.04 / 24.04 LTS
+# Incremental VPN server bootstrap for Ubuntu 26.04 LTS
 #
 # Installs and maintains:
 #   - VPN management user with SSH public-key access and passwordless sudo
@@ -36,12 +36,12 @@ set -Eeuo pipefail
 #   --swap auto|none|SIZE     Default: auto. Examples: 512M, 1G, 2G.
 #   --endpoint HOST           Client endpoint. Default: auto-detected public IPv4.
 #   --xray-port PORT          Default on first install: 443.
-#   --reality-target HOST     Default on first install: www.microsoft.com.
+#   --reality-target HOST     Default on first install: www.cloudflare.com.
 #   --xray-image IMAGE        Default on first install: ghcr.io/xtls/xray-core:26.3.27.
 #                             The exact stable version is pinned for reproducibility;
 #                             every run checks GitHub's latest stable release and warns
 #                             when the configured version is outdated.
-#   --block-ru                Enable RU destination blocking (opt-in on first install).
+#   --block-ru                Enable RU destination blocking (default on first install).
 #   --no-block-ru             Disable RU destination blocking.
 #   --no-firewall             Do not configure/enable UFW.
 #   --harden-ssh              Second step: run via sudo from the management user.
@@ -61,7 +61,6 @@ VPN_ROOT="/opt/vpn-stack"
 XRAY_DIR="$VPN_ROOT/xray"
 USERS_FILE="$VPN_ROOT/users.json"
 STATE_FILE="$VPN_ROOT/state.json"
-COMPOSE_FILE="$VPN_ROOT/compose.yml"
 LOCK_FILE="$VPN_ROOT/.lock"
 XRAY_CONTAINER="xray-reality"
 
@@ -72,6 +71,7 @@ SWAP_SIZE="auto"
 ENDPOINT_ARG=""
 XRAY_PORT_ARG=""
 REALITY_TARGET_ARG=""
+REALITY_DESTINATION=""
 XRAY_IMAGE_ARG=""
 BLOCK_RU_ARG=""
 CONFIGURE_FIREWALL=1
@@ -79,7 +79,7 @@ SSH_HARDENING=0
 PACKAGE_UPGRADE=1
 
 DEFAULT_XRAY_PORT=443
-DEFAULT_REALITY_TARGET="www.microsoft.com"
+DEFAULT_REALITY_TARGET="www.cloudflare.com"
 DEFAULT_XRAY_IMAGE="ghcr.io/xtls/xray-core:26.3.27"
 LEGACY_BOOTSTRAP_PRERELEASE_IMAGE="ghcr.io/xtls/xray-core:26.9.8"
 XRAY_RELEASES_API="https://api.github.com/repos/XTLS/Xray-core/releases"
@@ -114,11 +114,11 @@ Options:
   --endpoint HOST             Client endpoint. Default: detected public IPv4.
   --xray-port PORT            Xray TCP port. Default on first install: 443.
   --reality-target HOST       REALITY target/SNI hostname.
-                              Default on first install: www.microsoft.com.
+                              Default on first install: www.cloudflare.com.
   --xray-image IMAGE          Pin a specific Xray Docker image.
                               Default on first install: ghcr.io/xtls/xray-core:26.3.27.
   --block-ru                  Block Russian IP destinations and .ru/.su/.рф domains.
-                              Disabled by default on first install.
+                              Enabled by default on first install.
   --no-block-ru               Disable RU destination blocking.
   --no-firewall               Do not configure or enable UFW.
   --harden-ssh                Second step, after testing a new management-user SSH login.
@@ -455,10 +455,7 @@ log "OPERATING SYSTEM"
 # shellcheck disable=SC1091
 source /etc/os-release
 [[ "${ID:-}" == "ubuntu" ]] || die "This bootstrap currently supports Ubuntu only."
-case "${VERSION_ID:-}" in
-    22.04|24.04) ;;
-    *) die "Unsupported Ubuntu version: ${VERSION_ID:-unknown}. Use Ubuntu 22.04 or 24.04 LTS." ;;
-esac
+[[ "${VERSION_ID:-}" == "26.04" ]] || die "Unsupported Ubuntu version: ${VERSION_ID:-unknown}. Use Ubuntu 26.04 LTS."
 
 echo "Distribution : ${PRETTY_NAME:-Ubuntu}"
 echo "Kernel       : $(uname -r)"
@@ -731,8 +728,8 @@ docker info >/dev/null
 
 echo "Docker: $(docker --version)"
 if ! docker compose version >/dev/null 2>&1; then
-    # Ubuntu 24.04 ships the standalone Compose v2 CLI plugin in the
-    # docker-compose-v2 package (universe). Install only this missing piece.
+    # Use Ubuntu's separately packaged Compose plugin when available.
+    # Install only this missing piece.
     # Installing/upgrading Docker Engine or containerd would endanger the
     # already-running AmneziaWG backup VPN, so reject such APT plans.
     if [[ "$DOCKER_PREEXISTING" -eq 1 ]]; then
@@ -949,6 +946,7 @@ if [[ -f "$STATE_FILE" ]]; then
     XRAY_IMAGE="$(jq -r '.xray_image' "$STATE_FILE")"
     XRAY_PORT="$(jq -r '.xray_port' "$STATE_FILE")"
     REALITY_TARGET="$(jq -r '.reality_target' "$STATE_FILE")"
+    REALITY_DESTINATION="$(jq -r '.reality_destination // empty' "$STATE_FILE")"
     REALITY_PRIVATE_KEY="$(jq -r '.reality_private_key' "$STATE_FILE")"
     REALITY_PUBLIC_KEY="$(jq -r '.reality_public_key' "$STATE_FILE")"
     ENDPOINT_MODE="$(jq -r '.endpoint_mode // "auto"' "$STATE_FILE")"
@@ -974,7 +972,10 @@ if [[ -f "$STATE_FILE" ]]; then
         fi
     fi
     if [[ -n "$XRAY_PORT_ARG" ]]; then XRAY_PORT="$XRAY_PORT_ARG"; fi
-    if [[ -n "$REALITY_TARGET_ARG" ]]; then REALITY_TARGET="$REALITY_TARGET_ARG"; fi
+    if [[ -n "$REALITY_TARGET_ARG" && "$REALITY_TARGET_ARG" != "$REALITY_TARGET" ]]; then
+        REALITY_TARGET="$REALITY_TARGET_ARG"
+        REALITY_DESTINATION=""
+    fi
     if [[ -n "$BLOCK_RU_ARG" ]]; then BLOCK_RU="$BLOCK_RU_ARG"; fi
     if [[ -n "$ENDPOINT_ARG" ]]; then
         ENDPOINT_MODE="manual"
@@ -988,7 +989,7 @@ else
     XRAY_IMAGE="${XRAY_IMAGE_ARG:-$DEFAULT_XRAY_IMAGE}"
     XRAY_PORT="${XRAY_PORT_ARG:-$DEFAULT_XRAY_PORT}"
     REALITY_TARGET="${REALITY_TARGET_ARG:-$DEFAULT_REALITY_TARGET}"
-    BLOCK_RU="${BLOCK_RU_ARG:-false}"
+    BLOCK_RU="${BLOCK_RU_ARG:-true}"
 
     if [[ -n "$ENDPOINT_ARG" ]]; then
         ENDPOINT_MODE="manual"
@@ -1014,6 +1015,10 @@ done
 is_valid_hostname_or_ip "$ENDPOINT_HOST" || die "Invalid endpoint host: $ENDPOINT_HOST"
 is_valid_hostname_or_ip "$REALITY_TARGET" || die "Invalid REALITY target: $REALITY_TARGET"
 [[ "$REALITY_TARGET" != *:* ]] || die "REALITY target must be a hostname without a port."
+if [[ -n "$REALITY_DESTINATION" ]]; then
+    is_valid_hostname_or_ip "$REALITY_DESTINATION" && [[ "$REALITY_DESTINATION" != *:* ]] ||
+        die "Invalid REALITY destination in state."
+fi
 [[ "$BLOCK_RU" == "true" || "$BLOCK_RU" == "false" ]] || die "Invalid block_ru state."
 
 STATE_TMP="$(mktemp)"
@@ -1021,6 +1026,7 @@ jq -Rn \
     --arg image "$XRAY_IMAGE" \
     --argjson port "$XRAY_PORT" \
     --arg target "$REALITY_TARGET" \
+    --arg destination "$REALITY_DESTINATION" \
     --arg public_key "$REALITY_PUBLIC_KEY" \
     --arg endpoint_mode "$ENDPOINT_MODE" \
     --arg endpoint_host "$ENDPOINT_HOST" \
@@ -1040,7 +1046,8 @@ jq -Rn \
         server_ipv4:$server_ipv4,
         server_ipv6:$server_ipv6,
         ipv6_egress_ok:$ipv6_ok
-    }' > "$STATE_TMP" <<< "$REALITY_PRIVATE_KEY"
+    } + (if $destination == "" then {} else {reality_destination:$destination} end)' \
+    > "$STATE_TMP" <<< "$REALITY_PRIVATE_KEY"
 if [[ ! -f "$STATE_FILE" ]] || ! cmp -s "$STATE_TMP" "$STATE_FILE"; then
     install -o root -g root -m 0600 "$STATE_TMP" "$STATE_FILE"
 fi
@@ -1058,17 +1065,17 @@ check_xray_version "$XRAY_IMAGE"
 # ------------------------------------------------------------------------------
 
 log "REALITY TARGET CHECK"
-# Validate both the certificate identity and HTTP/2 ALPN negotiation.  Merely
-# seeing "TLSv1.3" in openssl output can accept a mismatched or broken target.
+# Check the target certificate and HTTP/2 with the X25519 group used by
+# sing-box REALITY. The authenticated client handshake is a separate check.
 TLS_PROBE_OUTPUT=""
 if TLS_PROBE_OUTPUT="$(timeout 12 openssl s_client \
-    -connect "${REALITY_TARGET}:443" \
+    -connect "${REALITY_DESTINATION:-$REALITY_TARGET}:443" \
     -servername "$REALITY_TARGET" \
-    -tls1_3 -alpn h2 \
+    -tls1_3 -groups X25519 -alpn h2 \
     -verify_hostname "$REALITY_TARGET" \
     -verify_return_error </dev/null 2>&1)" && \
     grep -Fq 'ALPN protocol: h2' <<< "$TLS_PROBE_OUTPUT"; then
-    echo "REALITY target TLS 1.3, certificate hostname and HTTP/2: OK"
+    echo "REALITY target TLS 1.3 over X25519, certificate hostname and HTTP/2: OK"
 else
     warn "REALITY target diagnostic:"
     printf '%s\n' "$TLS_PROBE_OUTPUT" | tail -n 12 >&2
@@ -1107,8 +1114,6 @@ XRAY_IMAGE="$(jq -r '.xray_image' "$STATE_FILE")"
 XRAY_PORT="$(jq -r '.xray_port' "$STATE_FILE")"
 REALITY_TARGET="$(jq -r '.reality_target' "$STATE_FILE")"
 BLOCK_RU="$(jq -r '.block_ru' "$STATE_FILE")"
-IPV6_OK="$(jq -r '.ipv6_egress_ok' "$STATE_FILE")"
-
 # Keep the Xray process on an unprivileged container port. Docker publishes
 # the configured host port and performs the bridge-network forwarding. Enable
 # IPv6 on the private bridge whenever the host kernel supports IPv6, even if
@@ -1199,7 +1204,7 @@ jq -n \
             security:"reality",
             realitySettings:{
               show:false,
-              target:($target + ":443"),
+              target:(($state[0].reality_destination // $target) + ":443"),
               xver:0,
               serverNames:[$target],
               privateKey:$state[0].reality_private_key,
@@ -1268,27 +1273,6 @@ else
     CONFIG_UNCHANGED=0
 fi
 
-# Run a syntax validation on changed configs before any live mutation. An
-# unchanged, running deployment can be left untouched without pulling.
-if [[ "$CONFIG_UNCHANGED" -eq 0 ]]; then
-docker pull "$XRAY_IMAGE" >/dev/null
-
-if docker run --rm \
-    --network none \
-    -v "$CONFIG_TMP:/etc/xray/config.json:ro" \
-    "$XRAY_IMAGE" \
-    run -test -config /etc/xray/config.json >"$VALIDATION_LOG" 2>&1; then
-    :
-else
-    rc=$?
-    echo "ERROR: Xray configuration validation failed (exit code $rc)." >&2
-    echo "----- Xray validation output -----" >&2
-    cat "$VALIDATION_LOG" >&2
-    echo "----------------------------------" >&2
-    exit "$rc"
-fi
-fi  # new/changed Xray config
-
 # Use the normal Docker bridge model. The official Xray image remains non-root
 # and listens on an unprivileged container port. Docker publishes the requested
 # host port (443 by default) to that internal port. No root user override and no
@@ -1334,14 +1318,29 @@ if [[ "$CONFIG_UNCHANGED" -eq 1 ]] &&
     exit 0
 fi
 
-# A modified Compose file needs the normal validated deployment path even if
-# config.json is unchanged.
-if [[ "$CONFIG_UNCHANGED" -eq 1 ]]; then
-    docker pull "$XRAY_IMAGE" >/dev/null
-    docker run --rm --network none \
-        -v "$CONFIG_TMP:/etc/xray/config.json:ro" "$XRAY_IMAGE" \
-        run -test -config /etc/xray/config.json >"$VALIDATION_LOG" 2>&1 ||
-        { cat "$VALIDATION_LOG" >&2; exit 1; }
+# Xray validation errors can include the value of a malformed credential.
+redact_xray_diagnostics() {
+    jq -Rr --slurpfile config "$CONFIG_TMP" '
+        [$config[0].inbounds[] |
+            .settings.clients[].id, .streamSettings.realitySettings.privateKey,
+            .streamSettings.realitySettings.shortIds[] |
+            strings | select(length > 0)] as $credentials |
+        if contains("vless://") then "[redacted VLESS URI]"
+        else reduce $credentials[] as $value (. ; split($value) | join("[redacted]"))
+        end
+    '
+}
+
+docker pull "$XRAY_IMAGE" >/dev/null
+if docker run --rm --network none \
+    -v "$CONFIG_TMP:/etc/xray/config.json:ro" "$XRAY_IMAGE" \
+    run -test -config /etc/xray/config.json >"$VALIDATION_LOG" 2>&1; then
+    :
+else
+    rc=$?
+    echo "ERROR: Xray configuration validation failed (exit code $rc)." >&2
+    redact_xray_diagnostics < "$VALIDATION_LOG" >&2 || true
+    exit "$rc"
 fi
 DEPLOY_PENDING=1
 install -o root -g root -m 0644 "$CONFIG_TMP" "$XRAY_DIR/config.json"
@@ -1362,7 +1361,7 @@ for _ in $(seq 1 20); do
 done
 
 echo "ERROR: Xray did not become ready through published host TCP/$XRAY_PORT." >&2
-docker logs --tail 100 "$XRAY_CONTAINER" >&2 || true
+docker logs --tail 100 "$XRAY_CONTAINER" 2>&1 | redact_xray_diagnostics >&2 || true
 exit 1
 RENDER
 chmod 0700 /usr/local/libexec/vpn-render-xray
@@ -1617,7 +1616,6 @@ STATE_TRANSACTION=0
 
 # Verify the Docker-published host port over IPv4.
 if ! nc -4 -z -w 2 127.0.0.1 "$XRAY_PORT"; then
-    docker logs --tail 100 "$XRAY_CONTAINER" || true
     die "Xray container is running but Docker is not forwarding IPv4 TCP/$XRAY_PORT to Xray."
 fi
 

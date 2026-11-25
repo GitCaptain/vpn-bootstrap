@@ -16,7 +16,7 @@ Usage:
       [--xray-ssh-public-key ~/.ssh/xray.pub]
       [--amnezia-ssh-private-key ~/.ssh/amnezia]
       [--amnezia-ssh-public-key ~/.ssh/amnezia.pub]
-      --confirm-disable-root-ssh
+      [--block-ru-egress] --confirm-disable-root-ssh
 
 Required:
   --server HOST                  VPS IP address or DNS hostname.
@@ -39,12 +39,15 @@ New SSH management accounts (paths to files on THIS computer):
   --xray-ssh-public-key          Public key installed for xray.
   --amnezia-ssh-private-key      Local key used to verify new amnezia login.
   --amnezia-ssh-public-key       Public key installed for amnezia.
+  --block-ru-egress              Reject Russian destination IPs in Xray and
+                                 AmneziaWG (requires nftables on the VPS).
 
 Notes:
   - Private key files NEVER get copied to the VPS; only public keys do.
   - Defaults for omitted key flags are ~/.ssh/<account> and .pub.
   - 'amnezia' preparation does NOT reinstall an existing AWG container.
   - Existing Docker and AmneziaWG must remain untouched; Xray uses TCP/443.
+  - Xray blocks Russian IP ranges and .ru/.su/.рф destinations server-side.
   - A failed installation must NOT disable root SSH.
   - Reruns reuse existing users/keys. Check docs/EXISTING_AMNEZIA_RUNBOOK.md.
 
@@ -72,6 +75,7 @@ XRAY_PUB="$HOME/.ssh/xray.pub"
 AMNEZIA_KEY="$HOME/.ssh/amnezia"
 AMNEZIA_PUB="$HOME/.ssh/amnezia.pub"
 CONFIRM_ROOT_LOCKOUT=0
+BLOCK_RU_EGRESS=0
 while (( $# > 0 )); do
     # Fail clearly on missing values instead of reading an unset $2.
     case "$1" in
@@ -92,6 +96,7 @@ while (( $# > 0 )); do
         --xray-ssh-public-key|--xray-pubkey) XRAY_PUB="$2"; shift 2 ;;
         --amnezia-ssh-private-key|--amnezia-key) AMNEZIA_KEY="$2"; shift 2 ;;
         --amnezia-ssh-public-key|--amnezia-pubkey) AMNEZIA_PUB="$2"; shift 2 ;;
+        --block-ru-egress) BLOCK_RU_EGRESS=1; shift ;;
         --confirm-disable-root-ssh|--confirm-root-ssh-lockout) CONFIRM_ROOT_LOCKOUT=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "Unknown option: $1" ;;
@@ -115,6 +120,9 @@ for cmd in ssh ssh-keygen awk bash; do
     command -v "$cmd" >/dev/null || die "Missing $cmd"
 done
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ "$BLOCK_RU_EGRESS" -eq 1 && ! -r "$SCRIPT_DIR/bin/vpn-ru-egress.py" ]]; then
+    die "Missing local script bin/vpn-ru-egress.py"
+fi
 for file in bin/ensure-vpnadmin-remote.sh bin/root-ssh-policy-remote.sh \
             bin/guard-awg-remote.sh; do
     [[ -f "$SCRIPT_DIR/$file" ]] || die "Missing local script $file"
@@ -181,12 +189,14 @@ run_remote_admin_script() {
         -o IdentitiesOnly=yes "vpnadmin@$SERVER" \
         "exec sudo -n bash -s -- $encoded" < "$script"
 }
+require_ubuntu='. /etc/os-release && [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 26.04 ] || { echo "This checkout requires Ubuntu 26.04 LTS." >&2; exit 1; }; '
 if admin_ready; then
+    ssh_using_key "$ADMIN_KEY" vpnadmin "${require_ubuntu}true" </dev/null
     echo "Existing vpnadmin SSH account confirmed; skipping initial admin creation."
 else
     echo "Provisioning persistent vpnadmin from $INITIAL_USER SSH account."
     printf -v escaped_pub '%q' "$ADMIN_PUB_VALUE"
-    remote_cmd="if [ \"\$(id -u)\" -eq 0 ]; then exec bash -s -- $escaped_pub; else exec sudo -n bash -s -- $escaped_pub; fi"
+    remote_cmd="${require_ubuntu}if [ \"\$(id -u)\" -eq 0 ]; then exec bash -s -- $escaped_pub; else exec sudo -n bash -s -- $escaped_pub; fi"
     ssh_using_key "$INITIAL_KEY" "$INITIAL_USER" "$remote_cmd" \
         < "$SCRIPT_DIR/bin/ensure-vpnadmin-remote.sh" ||
         die "Failed to provision vpnadmin; existing SSH access left unchanged"
@@ -201,7 +211,7 @@ if [[ "$PROTOCOL" == xray || "$PROTOCOL" == both ]]; then
     echo "Installing/checking Xray."
     bash "$SCRIPT_DIR/bin/setup-xray-remote.sh" \
         "$SERVER" vpnadmin "$ADMIN_KEY" "$XRAY_PUB" "$PORT" \
-        -- --skip-package-upgrade --no-ssh-hardening --no-block-ru --no-firewall
+        -- --skip-package-upgrade --no-ssh-hardening --block-ru --no-firewall
     run_remote_admin_script "$SCRIPT_DIR/bin/verify-xray-remote.sh"
     verify_service_login xray "$XRAY_KEY"
     awg_after="$(run_remote_admin_script "$SCRIPT_DIR/bin/guard-awg-remote.sh")"
@@ -218,6 +228,15 @@ if [[ "$PROTOCOL" == amnezia || "$PROTOCOL" == both ]]; then
     verify_service_login amnezia "$AMNEZIA_KEY"
     # This checks the SSH preparation only. Official AmneziaVPN still installs
     # or discovers the actual AWG container via its Self-hosted connection.
+fi
+
+if [[ "$BLOCK_RU_EGRESS" -eq 1 ]]; then
+    echo "Installing the opt-in VPN egress filter."
+    remote_filter=$(cat <<'EOF'
+exec sudo -n bash -c 'set -eu; umask 077; script=$(mktemp); trap "rm -f -- $script" EXIT; cat > "$script"; python3 "$script" install'
+EOF
+    )
+    ssh_using_key "$ADMIN_KEY" vpnadmin "$remote_filter" < "$SCRIPT_DIR/bin/vpn-ru-egress.py"
 fi
 
 echo "Disabling root SSH (password AND public key), with scheduled recovery."

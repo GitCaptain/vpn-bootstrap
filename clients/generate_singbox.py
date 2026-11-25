@@ -5,10 +5,12 @@ Default routing: DIRECT. Only explicitly selected domains or processes use Xray.
 No credentials or generated profiles should be committed to git.
 """
 import argparse
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
@@ -84,12 +86,33 @@ def load_iplist_rule_set(path):
             ):
                 raise ValueError("Invalid iplist values in " + key)
             if entries:
+                if key == "ip_cidr":
+                    try:
+                        entries = [str(ipaddress.ip_network(value, strict=False)) for value in entries]
+                    except ValueError as error:
+                        raise ValueError("Invalid CIDR in iplist rule-set") from error
                 values[key] = entries
         if values:
             result.append(values)
     if not result:
         raise ValueError("The iplist rule-set is empty; select some portals/groups on the website")
     return result
+
+
+def warn_about_cidr_coverage(rules):
+    networks = {4: [], 6: []}
+    for rule in rules:
+        for value in rule.get("ip_cidr", ()):
+            network = ipaddress.ip_network(value)
+            networks[network.version].append(network)
+    for version, entries in networks.items():
+        if not entries:
+            continue
+        addresses = sum(net.num_addresses for net in ipaddress.collapse_addresses(entries))
+        coverage = addresses / (1 << entries[0].max_prefixlen)
+        if coverage >= 0.01:
+            print(f"WARNING: imported CIDRs cover {coverage:.2%} of IPv{version} space "
+                  "and can proxy unrelated sites sharing those networks.", file=sys.stderr)
 
 
 def append_iplist_rules(config, iplist_rules):
@@ -121,7 +144,8 @@ def append_iplist_rules(config, iplist_rules):
 
 
 def build(conn, platform, proxy_domains=(), direct_domains=(), block_domains=(),
-          proxy_apps=(), proxy_processes=(), fingerprint=None, iplist_rules=()):
+          proxy_apps=(), proxy_processes=(), fingerprint=None, iplist_rules=(),
+          ipv4_only=False):
     if platform not in PLATFORMS:
         raise ValueError("Unsupported platform")
     if proxy_apps and platform != "android":
@@ -129,9 +153,17 @@ def build(conn, platform, proxy_domains=(), direct_domains=(), block_domains=(),
     if proxy_processes and platform not in ("windows", "linux", "macos"):
         raise ValueError("Process rules are supported here only on Windows, Linux and macOS")
 
-    tun = {"type": "tun", "tag": "tun-in",
-           "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-           "auto_route": True, "dns_mode": "hijack", "mtu": 1400}
+    tun_addresses = ["172.19.0.1/30"]
+    if not ipv4_only:
+        tun_addresses.append("fdfe:dcba:9876::1/126")
+    tun = {"type": "tun", "tag": "tun-in", "address": tun_addresses,
+           "auto_route": True, "mtu": 1400}
+    if platform == "android":
+        # Use the userspace TCP stack on Android. On affected kernels, the
+        # default mixed stack receives TCP SYNs but never accepts the connection.
+        tun["stack"] = "gvisor"
+    else:
+        tun["dns_mode"] = "hijack"
     if platform in ("linux", "windows"):
         tun["strict_route"] = True
     if platform == "linux":
@@ -173,7 +205,8 @@ def build(conn, platform, proxy_domains=(), direct_domains=(), block_domains=(),
                 {"type": "https", "tag": "remote-dns", "server": "1.1.1.1",
                  "server_port": 443, "detour": "proxy"}
             ],
-            "rules": dns_rules, "final": "local-dns", "strategy": "prefer_ipv4"
+            "rules": dns_rules, "final": "local-dns",
+            "strategy": "ipv4_only" if ipv4_only else "prefer_ipv4"
         },
         "inbounds": [tun],
         "outbounds": [
@@ -189,21 +222,26 @@ def build(conn, platform, proxy_domains=(), direct_domains=(), block_domains=(),
         "route": {"rules": rules, "final": "direct",
                   "default_domain_resolver": "local-dns"}
     }
-    if platform in ("windows", "linux", "macos"):
+    # SFA uses interface detection to protect outbound sockets from the VPN.
+    if platform in ("windows", "linux", "macos", "android"):
         config["route"]["auto_detect_interface"] = True
     append_iplist_rules(config, iplist_rules)
     return config
 
-def secure_write(path, content):
+def secure_write(path, content, *, overwrite=False):
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
+    if not overwrite and path.exists():
         raise FileExistsError(f"Refusing to overwrite {path}")
     fd, temp = tempfile.mkstemp(prefix=".singbox-", dir=path.parent, text=True)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(content)
-        os.replace(temp, path)
+        if overwrite:
+            os.replace(temp, path)
+        else:
+            # Fail if another writer created the destination while we wrote.
+            os.link(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
 
@@ -212,24 +250,30 @@ def main():
     parser.add_argument("--link-file", required=True, help="File containing vpn-show-user output")
     parser.add_argument("--platform", required=True, choices=PLATFORMS)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Atomically update an existing output profile at the same path")
     parser.add_argument("--proxy-domain", action="append", default=[])
     parser.add_argument("--iplist-rule-set", action="append", default=[],
                         metavar="FILE", help="Downloaded JSON from iplist.opencck.org: Sing-box rule-set (json), one or more files")
     parser.add_argument("--direct-domain", action="append", default=[])
     parser.add_argument("--block-domain", action="append", default=[])
     parser.add_argument("--proxy-app", action="append", default=[], help="Android package")
-    parser.add_argument("--proxy-process", action="append", default=[], help="Windows/Linux process")
+    parser.add_argument("--proxy-process", action="append", default=[], help="Windows/Linux/macOS process")
     parser.add_argument("--fingerprint", default=None)
+    parser.add_argument("--ipv4-only", action="store_true",
+                        help="Use an IPv4 TUN and omit IPv6 addresses from sing-box DNS answers")
     args = parser.parse_args()
     iplist_rules = []
     for path in args.iplist_rule_set:
         iplist_rules.extend(load_iplist_rule_set(path))
+    warn_about_cidr_coverage(iplist_rules)
     config = build(
         parse_link(Path(args.link_file).read_text(encoding="utf-8")),
         args.platform, args.proxy_domain, args.direct_domain,
         args.block_domain, args.proxy_app, args.proxy_process,
-        args.fingerprint, iplist_rules)
-    secure_write(Path(args.output), json.dumps(config, ensure_ascii=False, indent=2) + "\n")
+        args.fingerprint, iplist_rules, ipv4_only=args.ipv4_only)
+    secure_write(Path(args.output), json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+                 overwrite=args.overwrite)
 
 if __name__ == "__main__":
     main()

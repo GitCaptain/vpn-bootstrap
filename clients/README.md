@@ -6,6 +6,10 @@ REALITY URI. Do not commit this link, generated JSON, UUIDs, shortIds or keys.
 This generator targets sing-box 1.14+ config format and the sing-box graphical
 clients for Android, iOS, macOS, Windows and Linux. Client/kernel versions
 must be tested against the pinned Xray version before upgrading.
+Android profiles enable automatic interface detection for the official
+client's VPN socket protection. They use the default TUN DNS mode and keep
+the DNS interception rule explicit, allowing the profile to load in
+sing-box 1.13.21 as well.
 
 ## Выбор сайтов мышкой на iplist.opencck.org (без ручных доменов)
 
@@ -56,6 +60,11 @@ sing-box check -c "$HOME/.config/vpn-bootstrap/macos-iplist.json"
 --iplist-rule-set "$HOME/Downloads/ip-list-cidr.json"
 ```
 
+Широкие CIDR могут включать общие сети CDN и затрагивать сайты вне выбранных
+категорий. Генератор предупреждает, когда объединённый список охватывает
+1% и более пространства IPv4 или IPv6. Для выборочной маршрутизации сайтов
+начни с экспорта доменов и добавляй CIDR для приложений, которым они нужны.
+
 Экспортируй именно **Sing-box rule-set (json)**, не `JSON`, `Amnezia`
 и не `Sing-box rule-set (srs)` — эти файлы имеют другой формат. Скрипт
 проверит структуру данных и не выполнит потенциальные действия из чужого JSON:
@@ -82,6 +91,14 @@ DNS defaults to the platform's local resolver; selected proxy domains use
 Cloudflare DoH over Xray. Websites with shared CDNs, embedded third-party
 requests, browser DoH, or encrypted ClientHello can require more rules.
 DNS and per-app behavior must be verified on actual devices.
+
+The unified bootstrap enables Xray's server-side block for Russian GeoIP
+ranges and .ru/.su/.рф domains. Direct client connections are outside Xray's
+server routing.
+
+On a network without usable native IPv6, add `--ipv4-only` to generate
+an IPv4 TUN and omit IPv6 addresses from sing-box DNS answers. This setting
+applies to the generated profile.
 
 ## Example
 
@@ -173,9 +190,8 @@ Replace `VPS_IP` with your server's address. `api.ipify.org` is an
 profile is enabled. Remove it from routing after testing if desired.
 
 The generator writes `macos.json` with mode 0600; do not store the profile
-inside the Git checkout. If the output file already exists, the generator
-intentionally refuses to overwrite it. Back it up locally and choose a new
-output name for another version.
+inside the Git checkout. To refresh an existing profile, keep the same
+`--output` path and add `--overwrite`.
 
 Open SFM, go to Profiles, create a **Local** profile, open its JSON editor,
 paste the contents of `macos.json`, save and select it; start the
@@ -212,9 +228,8 @@ Russian website too. If the reported IPs do not behave as expected, inspect
 SFM's connection dashboard and service log; a successful `sing-box check`
 alone does not establish a working VLESS/REALITY handshake.
 
-On some Macs, a VPN app running concurrently can interfere with SFM's
-NetworkExtension routing; test with the backup AmneziaVPN tunnel disconnected
-on **the Mac**, without stopping its server container.
+Disconnect AmneziaVPN on the Mac before enabling SFM. After the checks,
+disconnect SFM and reconnect AmneziaVPN on the Mac.
 
 Official references:
 - https://sing-box.sagernet.org/clients/apple/

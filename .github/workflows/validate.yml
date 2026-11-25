@@ -4,11 +4,13 @@ on:
   pull_request:
   push:
     branches:
+      - master
+      - legacy/ubuntu-24.04
       - fix/selective-xray-routing-2026-11
 
 jobs:
   static-checks:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
       - name: Check Bash syntax
@@ -23,10 +25,16 @@ jobs:
           bash -n bin/add-admin-key.sh
           bash -n bin/root-ssh-policy-remote.sh
           bash -n bin/verify-xray-remote.sh
+          bash -n bin/set-xray-reality-target-remote.sh
       - name: Offline bootstrap safety guards
         run: bash tests/smoke-bootstrap.sh
       - name: Check Python syntax
-        run: python3 -m py_compile clients/generate_singbox.py
+        run: python3 -m py_compile clients/generate_singbox.py bin/vpn-ru-egress.py
+      - name: Verify RU egress policy in isolated Linux networks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables iproute2 iputils-ping
+          sudo bash tests/ru-egress-netns.sh
       - name: Run client generator tests
         run: python3 -m unittest discover -s clients/tests -v
       - name: Validate profiles using sing-box 1.14.4
@@ -55,9 +63,22 @@ jobs:
                   '&sni=www.example.com&fp=chrome'
                   '&pbk=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&sid=abcd1234&type=tcp')
           data = build(parse_link(link), sys.argv[2], proxy_domains=["openai.com"],
-               iplist_rules=load_iplist_rule_set(sys.argv[3]))
+               iplist_rules=load_iplist_rule_set(sys.argv[3]), ipv4_only=sys.argv[2] == "macos")
           with open(sys.argv[1], "w", encoding="utf8") as out:
               json.dump(data, out)
           PY
             "$singbox" check -c "$output"
           done
+      - name: Exercise an authenticated REALITY tunnel on loopback
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          archive="$RUNNER_TEMP/xray.zip"
+          curl --fail --location --silent --show-error \
+            'https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-linux-64.zip' \
+            --output "$archive"
+          echo "23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae  $archive" | sha256sum --check
+          unzip -j "$archive" xray -d "$RUNNER_TEMP"
+          python3 tests/reality-integration.py \
+            --xray "$RUNNER_TEMP/xray" \
+            --sing-box "$RUNNER_TEMP/sing-box-1.14.4-linux-amd64/sing-box"
