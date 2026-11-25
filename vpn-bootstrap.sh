@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 # ==============================================================================
-# Incremental VPN server bootstrap for Ubuntu 26.04 LTS
+# Incremental VPN server bootstrap for Ubuntu 24.04 LTS
 #
 # Installs and maintains:
 #   - VPN management user with SSH public-key access and passwordless sudo
@@ -455,7 +455,7 @@ log "OPERATING SYSTEM"
 # shellcheck disable=SC1091
 source /etc/os-release
 [[ "${ID:-}" == "ubuntu" ]] || die "This bootstrap currently supports Ubuntu only."
-[[ "${VERSION_ID:-}" == "26.04" ]] || die "Unsupported Ubuntu version: ${VERSION_ID:-unknown}. Use Ubuntu 26.04 LTS."
+[[ "${VERSION_ID:-}" == "24.04" ]] || die "Unsupported Ubuntu version: ${VERSION_ID:-unknown}. Use Ubuntu 24.04 LTS."
 
 echo "Distribution : ${PRETTY_NAME:-Ubuntu}"
 echo "Kernel       : $(uname -r)"

@@ -36,7 +36,7 @@ Confirm **before any modification**:
 
 ## Phase 1: test changes off production
 
-Use a disposable Ubuntu 26.04 VPS snapshot/test VM with Docker and a
+Use a disposable Ubuntu 24.04 VPS snapshot/test VM with Docker and a
 separate UDP container. Run Xray bootstrap twice, compare the existing container
 ID/image/port and Xray state/UUIDs. Test failed root SSH re-login to verify the
 scheduled recovery timer restores sshd configuration. Github Actions syntax

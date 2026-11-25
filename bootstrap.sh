@@ -189,7 +189,7 @@ run_remote_admin_script() {
         -o IdentitiesOnly=yes "vpnadmin@$SERVER" \
         "exec sudo -n bash -s -- $encoded" < "$script"
 }
-require_ubuntu='. /etc/os-release && [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 26.04 ] || { echo "This checkout requires Ubuntu 26.04 LTS." >&2; exit 1; }; '
+require_ubuntu='. /etc/os-release && [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 24.04 ] || { echo "This checkout requires Ubuntu 24.04 LTS." >&2; exit 1; }; '
 if admin_ready; then
     ssh_using_key "$ADMIN_KEY" vpnadmin "${require_ubuntu}true" </dev/null
     echo "Existing vpnadmin SSH account confirmed; skipping initial admin creation."
