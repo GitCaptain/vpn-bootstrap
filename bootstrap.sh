@@ -16,6 +16,7 @@ Usage:
       [--xray-ssh-public-key ~/.ssh/xray.pub]
       [--amnezia-ssh-private-key ~/.ssh/amnezia]
       [--amnezia-ssh-public-key ~/.ssh/amnezia.pub]
+      [--monitoring-config PATH]
       [--block-ru-egress] --confirm-disable-root-ssh
 
 Required:
@@ -41,6 +42,8 @@ New SSH management accounts (paths to files on THIS computer):
   --amnezia-ssh-public-key       Public key installed for amnezia.
   --block-ru-egress              Reject Russian destination IPs in Xray and
                                  AmneziaWG (requires nftables on the VPS).
+  --monitoring-config PATH      Enable VPS monitoring using a private JSON
+                                 file of Healthchecks.io Ping URLs.
 
 Notes:
   - Private key files NEVER get copied to the VPS; only public keys do.
@@ -76,10 +79,11 @@ AMNEZIA_KEY="$HOME/.ssh/amnezia"
 AMNEZIA_PUB="$HOME/.ssh/amnezia.pub"
 CONFIRM_ROOT_LOCKOUT=0
 BLOCK_RU_EGRESS=0
+MONITORING_CONFIG=""
 while (( $# > 0 )); do
     # Fail clearly on missing values instead of reading an unset $2.
     case "$1" in
-        --server|--protocol|--initial-ssh-user|--ssh-user|--initial-ssh-private-key|--ssh-key|--server-ssh-port|--ssh-port|--vpnadmin-ssh-private-key|--admin-key|--vpnadmin-ssh-public-key|--admin-pubkey|--xray-ssh-private-key|--xray-key|--xray-ssh-public-key|--xray-pubkey|--amnezia-ssh-private-key|--amnezia-key|--amnezia-ssh-public-key|--amnezia-pubkey)
+        --server|--protocol|--initial-ssh-user|--ssh-user|--initial-ssh-private-key|--ssh-key|--server-ssh-port|--ssh-port|--vpnadmin-ssh-private-key|--admin-key|--vpnadmin-ssh-public-key|--admin-pubkey|--xray-ssh-private-key|--xray-key|--xray-ssh-public-key|--xray-pubkey|--amnezia-ssh-private-key|--amnezia-key|--amnezia-ssh-public-key|--amnezia-pubkey|--monitoring-config)
             (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] ||
                 die "Missing value for $1"
             ;;
@@ -97,6 +101,7 @@ while (( $# > 0 )); do
         --amnezia-ssh-private-key|--amnezia-key) AMNEZIA_KEY="$2"; shift 2 ;;
         --amnezia-ssh-public-key|--amnezia-pubkey) AMNEZIA_PUB="$2"; shift 2 ;;
         --block-ru-egress) BLOCK_RU_EGRESS=1; shift ;;
+        --monitoring-config) MONITORING_CONFIG="$2"; shift 2 ;;
         --confirm-disable-root-ssh|--confirm-root-ssh-lockout) CONFIRM_ROOT_LOCKOUT=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "Unknown option: $1" ;;
@@ -122,6 +127,10 @@ done
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 if [[ "$BLOCK_RU_EGRESS" -eq 1 && ! -r "$SCRIPT_DIR/bin/vpn-ru-egress.py" ]]; then
     die "Missing local script bin/vpn-ru-egress.py"
+fi
+if [[ -n "$MONITORING_CONFIG" ]]; then
+    python3 "$SCRIPT_DIR/monitoring/server.py" validate --config "$MONITORING_CONFIG" ||
+        die "Invalid monitoring configuration"
 fi
 for file in bin/ensure-vpnadmin-remote.sh bin/root-ssh-policy-remote.sh \
             bin/guard-awg-remote.sh; do
@@ -189,7 +198,7 @@ run_remote_admin_script() {
         -o IdentitiesOnly=yes "vpnadmin@$SERVER" \
         "exec sudo -n bash -s -- $encoded" < "$script"
 }
-require_ubuntu='. /etc/os-release && [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 26.04 ] || { echo "This checkout requires Ubuntu 26.04 LTS." >&2; exit 1; }; '
+require_ubuntu='. /etc/os-release && [ "${ID:-}" = ubuntu ] && { [ "${VERSION_ID:-}" = 24.04 ] || [ "${VERSION_ID:-}" = 26.04 ]; } || { echo "This checkout requires Ubuntu 24.04 or 26.04 LTS." >&2; exit 1; }; '
 if admin_ready; then
     ssh_using_key "$ADMIN_KEY" vpnadmin "${require_ubuntu}true" </dev/null
     echo "Existing vpnadmin SSH account confirmed; skipping initial admin creation."
@@ -237,6 +246,10 @@ exec sudo -n bash -c 'set -eu; umask 077; script=$(mktemp); trap "rm -f -- $scri
 EOF
     )
     ssh_using_key "$ADMIN_KEY" vpnadmin "$remote_filter" < "$SCRIPT_DIR/bin/vpn-ru-egress.py"
+fi
+
+if [[ -n "$MONITORING_CONFIG" ]]; then
+    bash "$SCRIPT_DIR/bin/setup-vpn-monitoring.sh" "$SERVER" vpnadmin "$ADMIN_KEY" "$MONITORING_CONFIG" "$PORT"
 fi
 
 echo "Disabling root SSH (password AND public key), with scheduled recovery."

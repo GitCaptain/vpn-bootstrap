@@ -147,7 +147,8 @@ compatibility changes. Create a fresh named device profile for each device,
 test IP/DNS and selected/direct domains, and only then roll out to other devices.
 
 AmneziaWG remains **independent backup VPN** (different protocol, client and
-credentials). Its setup belongs to the `amnezia` branch, not to this generator.
+credentials). Bootstrap prepares SSH for the official AmneziaVPN installer.
+See [remote setup](../docs/REMOTE_SETUP.md).
 
 ## macOS: first connection (standalone SFM)
 

@@ -10,7 +10,11 @@ on:
 
 jobs:
   static-checks:
-    runs-on: ubuntu-26.04
+    name: ${{ matrix.ubuntu == 'ubuntu-26.04' && 'static-checks' || 'static-checks (Ubuntu 24.04)' }}
+    strategy:
+      matrix:
+        ubuntu: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.ubuntu }}
     steps:
       - uses: actions/checkout@v4
       - name: Check Bash syntax
@@ -26,6 +30,7 @@ jobs:
           bash -n bin/root-ssh-policy-remote.sh
           bash -n bin/verify-xray-remote.sh
           bash -n bin/set-xray-reality-target-remote.sh
+          bash -n bin/setup-vpn-monitoring.sh
       - name: Offline bootstrap safety guards
         run: bash tests/smoke-bootstrap.sh
       - name: Check Python syntax
@@ -37,6 +42,8 @@ jobs:
           sudo bash tests/ru-egress-netns.sh
       - name: Run client generator tests
         run: python3 -m unittest discover -s clients/tests -v
+      - name: Test opt-in monitoring and heartbeat privacy
+        run: python3 -m unittest discover -s monitoring/tests -v
       - name: Validate profiles using sing-box 1.14.4
         shell: bash
         run: |

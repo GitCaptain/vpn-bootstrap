@@ -7,6 +7,7 @@ grep -q -- '--protocol xray|amnezia|both' <<< "$help"
 grep -q -- '--initial-ssh-private-key' <<< "$help"
 grep -q -- '--vpnadmin-ssh-private-key' <<< "$help"
 grep -q -- '--confirm-disable-root-ssh' <<< "$help"
+grep -q -- '--monitoring-config PATH' <<< "$help"
 grep -q -- 'Private key files NEVER get copied' <<< "$help"
 
 check_failure() {
@@ -24,6 +25,7 @@ check_failure() {
 check_failure 'Provide a safe --server address' --server '../bad' --protocol xray
 check_failure '--protocol must be' --server 203.0.113.20 --protocol invalid
 check_failure 'Missing value for --initial-ssh-user' --server 203.0.113.20 --protocol xray --initial-ssh-user
+check_failure 'Missing value for --monitoring-config' --server 203.0.113.20 --protocol xray --monitoring-config
 check_failure 'Missing --confirm-disable-root-ssh' --server 203.0.113.20 --protocol xray
 check_failure 'Missing SSH public key' \
     --server 203.0.113.20 --protocol xray --confirm-disable-root-ssh \
