@@ -24,11 +24,14 @@ XRAY = "xray-reality"
 AWG = re.compile(r"amnezia-awg[0-9-]*")
 
 
-def get_urls(config):
-    urls = ping_urls(read_config(config), NAMES)
-    if not urls:
+def get_checks(config):
+    settings = read_config(config)
+    if not settings:
         raise ProbeError("configure at least one server check")
-    return urls
+    if set(settings) - set(NAMES):
+        raise ProbeError("invalid server check names")
+    urls = ping_urls({name: url for name, url in settings.items() if url is not None}, NAMES)
+    return {name: urls.get(name) for name in settings}
 
 
 def containers():
@@ -106,10 +109,10 @@ def check_ru(snapshot):
             raise ProbeError("a VPN namespace is missing IPv4 or IPv6 RU rules")
 
 
-def perform(urls, send):
+def perform(configured, send):
     snapshot = {}
     failure = None
-    if set(urls) - {"vps"}:
+    if set(configured) - {"vps"}:
         try:
             snapshot = containers()
         except (ProbeError, OSError, ValueError, KeyError, TypeError):
@@ -129,21 +132,22 @@ def perform(urls, send):
         "amnezia": lambda: with_snapshot(check_awg, previous),
         "ru_egress": lambda: with_snapshot(check_ru),
     }
-    code = run_checks({name: checks[name] for name in urls}, urls if send else {})
+    urls = {name: url for name, url in configured.items() if url is not None} if send else {}
+    code = run_checks({name: checks[name] for name in configured}, urls)
     if send and snapshot:
         latest = {entry["Id"]: entry["RestartCount"] for entry in snapshot.values()}
         write_file(STATE, json.dumps(latest).encode())
     return code
 
 
-def install(urls):
+def install(checks):
     if os.geteuid() != 0:
         raise ProbeError("run the installer as root")
     INSTALL_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     for name in ("server.py", "common.py"):
         write_file(INSTALL_DIR / name, Path(__file__).with_name(name).read_bytes(), 0o644)
-    write_file(CONFIG, json.dumps(urls, indent=2).encode() + b"\n")
+    write_file(CONFIG, json.dumps(checks, indent=2).encode() + b"\n")
     units = {
         "service": """[Unit]
 Description=Check VPS and VPN health
@@ -183,13 +187,13 @@ def main():
     parser.add_argument("action", choices=("validate", "install", "check", "run"))
     parser.add_argument("--config", default=CONFIG)
     args = parser.parse_args()
-    urls = get_urls(args.config)
+    checks = get_checks(args.config)
     if args.action == "validate":
         return 0
     if args.action == "install":
-        install(urls)
+        install(checks)
         return 0
-    return perform(urls, send=args.action == "run")
+    return perform(checks, send=args.action == "run")
 
 
 if __name__ == "__main__":

@@ -81,6 +81,18 @@ class MonitoringTests(unittest.TestCase):
         probe.assert_called_once()
         heartbeat.assert_not_called()
 
+    def test_server_can_run_checks_without_ping_urls(self):
+        with tempfile.TemporaryDirectory() as temporary, redirect_stdout(io.StringIO()):
+            settings = Path(temporary) / "checks.json"
+            common.write_file(settings, b'{"vps": null}')
+            checks = server.get_checks(settings)
+            with mock.patch.object(server, "STATE", settings.with_name("container-state.json")), \
+                    mock.patch.object(server, "check_disk") as probe, \
+                    mock.patch.object(common, "heartbeat") as heartbeat:
+                self.assertEqual(server.perform(checks, send=True), 0)
+            probe.assert_called_once()
+            heartbeat.assert_not_called()
+
     def test_home_awg_routes_only_inside_the_temporary_network(self):
         with tempfile.TemporaryDirectory() as temporary:
             profile = Path(temporary) / "test.conf"
