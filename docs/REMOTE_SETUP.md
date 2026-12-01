@@ -56,7 +56,7 @@ Ubuntu пока не входит в заявленную матрицу под�
 
 ```bash
 bash bootstrap.sh \
-  --server 194.87.17.214 \
+  --server VPS_IP \
   --protocol xray \
   --initial-ssh-user root \
   --vpnadmin-ssh-private-key "$HOME/.ssh/vpnadmin" \
