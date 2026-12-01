@@ -156,4 +156,3 @@ that same account without changing its SSH key.
 The remote `ensure-vpnadmin-remote.sh` now runs `visudo -c` **before**
 creating any account or changing sudoers. Thus a pre-existing problem
 results in an early stop instead of a partial installation.
-

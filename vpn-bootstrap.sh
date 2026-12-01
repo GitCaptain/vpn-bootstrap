@@ -772,7 +772,7 @@ else
         jq -n '{"live-restore": true, "log-driver":"json-file", "log-opts":{"max-size":"10m","max-file":"3"}}' \
             > "$DOCKER_DAEMON_TMP"
     fi
-    
+
     if [[ ! -f "$DOCKER_DAEMON_JSON" ]] || ! cmp -s "$DOCKER_DAEMON_TMP" "$DOCKER_DAEMON_JSON"; then
         dockerd --validate --config-file "$DOCKER_DAEMON_TMP" >/dev/null
         DOCKER_CONFIG_BACKUP="$(mktemp)"
