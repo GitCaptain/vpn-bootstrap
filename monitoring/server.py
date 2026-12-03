@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check VPN services on the VPS and send Healthchecks.io heartbeats."""
+"""Check VPN services on the VPS and send optional monitoring heartbeats."""
 
 import argparse
 import json

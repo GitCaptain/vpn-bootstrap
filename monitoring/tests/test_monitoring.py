@@ -20,6 +20,10 @@ def ping_url():
     return f"https://hc-ping.com/{uuid4()}"
 
 
+def watchcat_ping_url():
+    return f"https://watchcat.io/p/cron/{uuid4().hex}"
+
+
 class MonitoringTests(unittest.TestCase):
     def test_only_base_https_healthchecks_urls_are_valid(self):
         url = ping_url()
@@ -30,6 +34,26 @@ class MonitoringTests(unittest.TestCase):
                 common.ping_urls({"xray": invalid}, server.NAMES)
         with self.assertRaises(common.ProbeError):
             common.ping_urls({"xray": url, "vps": url}, server.NAMES)
+
+    def test_watchcat_and_healthchecks_urls_can_share_a_configuration(self):
+        watchcat = watchcat_ping_url()
+        urls = {"xray": watchcat, "vps": "https://hc-ping.com/project-key/vpn-vps"}
+        self.assertEqual(common.ping_urls(urls, server.NAMES), urls)
+
+        for invalid in (
+            watchcat + "/start",
+            watchcat + "/fail",
+            watchcat + "?token=other",
+            watchcat + "#fragment",
+            watchcat.replace("https:", "http:"),
+            watchcat.replace("watchcat.io", "watchcat.io.example.org"),
+            watchcat.replace("watchcat.io", "user@watchcat.io"),
+            watchcat.replace("watchcat.io", "watchcat.io:443"),
+        ):
+            with self.assertRaises(common.ProbeError):
+                common.ping_urls({"xray": invalid}, server.NAMES)
+        with self.assertRaises(common.ProbeError):
+            common.ping_urls({"xray": watchcat, "vps": watchcat}, server.NAMES)
 
     def test_heartbeat_has_empty_payload_and_redacts_connection_errors(self):
         url = ping_url()
@@ -47,10 +71,26 @@ class MonitoringTests(unittest.TestCase):
                 common.heartbeat(url)
             self.assertNotIn(url, str(caught.exception))
 
+    def test_watchcat_heartbeat_uses_get_and_accepts_empty_success(self):
+        url = watchcat_ping_url()
+        with mock.patch.object(common, "build_opener") as builder:
+            response = builder.return_value.open.return_value.__enter__.return_value
+            response.status = 204
+            common.heartbeat(url)
+            request = builder.return_value.open.call_args.args[0]
+            self.assertEqual(request.get_method(), "GET")
+            self.assertIsNone(request.data)
+            response.read.assert_not_called()
+
+            response.status = 302
+            with self.assertRaises(common.ProbeError) as caught:
+                common.heartbeat(url)
+            self.assertNotIn(url, str(caught.exception))
+
     def test_failed_probe_sends_no_heartbeat_and_leaves_other_checks_running(self):
         failing = mock.Mock(side_effect=common.ProbeError("unhealthy"))
         healthy = mock.Mock()
-        urls = {key: ping_url() for key in ("xray", "vps")}
+        urls = {"xray": ping_url(), "vps": watchcat_ping_url()}
         with mock.patch.object(common, "heartbeat") as heartbeat, redirect_stdout(io.StringIO()) as log:
             self.assertEqual(common.run_checks({"xray": failing, "vps": healthy}, urls), 1)
         heartbeat.assert_called_once_with(urls["vps"])

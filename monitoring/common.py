@@ -1,4 +1,4 @@
-"""Private monitoring configuration and empty Healthchecks.io pings."""
+"""Private monitoring configuration and empty heartbeat requests."""
 
 import json
 import os
@@ -45,27 +45,38 @@ def write_file(path, data, mode=0o600):
 
 def ping_urls(data, names):
     if not isinstance(data, dict) or set(data) - set(names):
-        raise ProbeError("invalid Healthchecks check names")
+        raise ProbeError("invalid heartbeat check names")
     checked = {}
     for name, value in data.items():
         if not isinstance(value, str):
-            raise ProbeError(f"{name}: expected a Healthchecks Ping URL")
-        url = urlsplit(value)
-        if (url.scheme != "https" or url.netloc != "hc-ping.com" or url.query or url.fragment
-                or not re.fullmatch(r"/[A-Za-z0-9_-]{1,128}(?:/[a-z0-9_-]{1,100})?", url.path)):
-            raise ProbeError(f"{name}: expected a base HTTPS Ping URL on hc-ping.com")
-        parts = url.path[1:].split("/")
+            raise ProbeError(f"{name}: expected a Ping URL")
         try:
-            identifier = UUID(parts[0])
+            url = urlsplit(value)
         except ValueError:
-            identifier = None
-        if (len(parts) == 1 and (identifier is None or str(identifier) != parts[0])) or (
-                len(parts) == 2 and identifier is not None):
-            raise ProbeError(f"{name}: use a base UUID or project/slug Ping URL")
-        checked[name] = "https://hc-ping.com" + url.path
+            raise ProbeError(f"{name}: invalid Ping URL") from None
+        if (url.scheme != "https" or url.netloc not in {"hc-ping.com", "watchcat.io"}
+                or url.query or url.fragment):
+            raise ProbeError(f"{name}: expected a base HTTPS Ping URL from Healthchecks.io or WatchCat")
+        if url.netloc == "watchcat.io":
+            if not re.fullmatch(r"/p/cron/[A-Za-z0-9_-]{1,128}", url.path):
+                raise ProbeError(f"{name}: expected a base WatchCat cron Ping URL")
+        elif not healthchecks_path(url.path):
+            raise ProbeError(f"{name}: use a base Healthchecks UUID or project/slug Ping URL")
+        checked[name] = f"https://{url.netloc}{url.path}"
     if len(set(checked.values())) != len(checked):
         raise ProbeError("use a different Ping URL for each check")
     return checked
+
+
+def healthchecks_path(path):
+    if not re.fullmatch(r"/[A-Za-z0-9_-]{1,128}(?:/[a-z0-9_-]{1,100})?", path):
+        return False
+    first, *slug = path[1:].split("/")
+    try:
+        identifier = UUID(first)
+    except ValueError:
+        return bool(slug)
+    return not slug and str(identifier) == first
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -76,14 +87,19 @@ class NoRedirect(HTTPRedirectHandler):
 def heartbeat(url):
     # Keep the request empty, skip environment proxies and reject redirects so
     # that the private Ping URL goes only to the configured endpoint.
-    request = Request(url, method="POST", data=b"", headers={"User-Agent": "vpn-bootstrap-monitor/1"})
+    watchcat = urlsplit(url).netloc == "watchcat.io"
+    provider = "WatchCat" if watchcat else "Healthchecks"
+    request = Request(url, method="GET" if watchcat else "POST", data=None if watchcat else b"",
+                      headers={"User-Agent": "vpn-bootstrap-monitor/1"})
     try:
         opener = build_opener(ProxyHandler({}), NoRedirect())
         with opener.open(request, timeout=5) as response:
-            if response.status != 200 or response.read(16).strip() != b"OK":
-                raise ProbeError("Healthchecks did not acknowledge the signal")
+            acknowledged = (200 <= response.status < 300 if watchcat
+                            else response.status == 200 and response.read(16).strip() == b"OK")
+            if not acknowledged:
+                raise ProbeError(f"{provider} did not acknowledge the signal")
     except OSError:
-        raise ProbeError("Healthchecks signal could not be delivered") from None
+        raise ProbeError(f"{provider} signal could not be delivered") from None
 
 
 def command(*args, timeout=8):

@@ -42,7 +42,7 @@ bootstrap подготавливает SSH для AmneziaVPN. Установка
 | `--amnezia-ssh-public-key` | Публичный ключ `amnezia` |
 | `--confirm-disable-root-ssh` | Явное согласие **запретить вход root по SSH и по паролю, и по ключу** в конце успешной установки |
 | `--block-ru-egress` | Включить общий запрет российских IP для Xray и AmneziaWG |
-| `--monitoring-config PATH` | Включить серверный мониторинг по приватному JSON с Ping URL Healthchecks.io |
+| `--monitoring-config PATH` | Включить серверный мониторинг по приватному JSON с Ping URL Healthchecks.io или WatchCat |
 
 Пути по умолчанию для новых пользователей: `~/.ssh/vpnadmin`,
 `~/.ssh/xray`, `~/.ssh/amnezia` и соответствующие `.pub`.
@@ -144,7 +144,7 @@ sudo /usr/local/libexec/vpn-ru-egress disable
 `--monitoring-config PATH` включает минутные проверки на VPS. Для уже
 настроенного сервера есть отдельный установщик, который добавляет только
 мониторинг. Домашняя проверка делает тестовый HTTPS-запрос через VPN с другой
-сети. Форматы JSON, порядок запуска и данные, которые получает Healthchecks.io,
+сети. Форматы JSON, порядок запуска и данные, которые получает сервис уведомлений,
 описаны в [инструкции по мониторингу](../monitoring/README.md).
 
 ## Смена цели REALITY на уже настроенном VPS

@@ -43,7 +43,7 @@ New SSH management accounts (paths to files on THIS computer):
   --block-ru-egress              Reject Russian destination IPs in Xray and
                                  AmneziaWG (requires nftables on the VPS).
   --monitoring-config PATH      Enable VPS monitoring using a private JSON
-                                 file of Healthchecks.io Ping URLs.
+                                 file of Healthchecks.io or WatchCat Ping URLs.
 
 Notes:
   - Private key files NEVER get copied to the VPS; only public keys do.
