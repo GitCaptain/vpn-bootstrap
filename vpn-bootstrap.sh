@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 # ==============================================================================
-# Incremental VPN server bootstrap for Ubuntu 22.04 / 24.04 LTS
+# Incremental VPN server bootstrap for Ubuntu 24.04 / 26.04 LTS
 #
 # Installs and maintains:
 #   - VPN management user with SSH public-key access and passwordless sudo
@@ -14,7 +14,8 @@ set -Eeuo pipefail
 #   - Xray-core: VLESS + XTLS Vision + REALITY
 #   - Xray runs as the official image's non-root user on a Docker bridge network
 #     (host VPN port is published to an unprivileged container port)
-#   - Optional blocking of Russian IP destinations and .ru/.su/.рф domains
+#   - Optional, explicit opt-in blocking of Russian destinations on Xray.
+#     Selective site/app routing is done on sing-box clients (default: direct).
 #   - Persistent per-device VPN user management commands
 #
 # The script is incremental/idempotent:
@@ -35,7 +36,7 @@ set -Eeuo pipefail
 #   --swap auto|none|SIZE     Default: auto. Examples: 512M, 1G, 2G.
 #   --endpoint HOST           Client endpoint. Default: auto-detected public IPv4.
 #   --xray-port PORT          Default on first install: 443.
-#   --reality-target HOST     Default on first install: www.microsoft.com.
+#   --reality-target HOST     Default on first install: www.cloudflare.com.
 #   --xray-image IMAGE        Default on first install: ghcr.io/xtls/xray-core:26.3.27.
 #                             The exact stable version is pinned for reproducibility;
 #                             every run checks GitHub's latest stable release and warns
@@ -60,7 +61,6 @@ VPN_ROOT="/opt/vpn-stack"
 XRAY_DIR="$VPN_ROOT/xray"
 USERS_FILE="$VPN_ROOT/users.json"
 STATE_FILE="$VPN_ROOT/state.json"
-COMPOSE_FILE="$VPN_ROOT/compose.yml"
 LOCK_FILE="$VPN_ROOT/.lock"
 XRAY_CONTAINER="xray-reality"
 
@@ -71,6 +71,7 @@ SWAP_SIZE="auto"
 ENDPOINT_ARG=""
 XRAY_PORT_ARG=""
 REALITY_TARGET_ARG=""
+REALITY_DESTINATION=""
 XRAY_IMAGE_ARG=""
 BLOCK_RU_ARG=""
 CONFIGURE_FIREWALL=1
@@ -78,7 +79,7 @@ SSH_HARDENING=0
 PACKAGE_UPGRADE=1
 
 DEFAULT_XRAY_PORT=443
-DEFAULT_REALITY_TARGET="www.microsoft.com"
+DEFAULT_REALITY_TARGET="www.cloudflare.com"
 DEFAULT_XRAY_IMAGE="ghcr.io/xtls/xray-core:26.3.27"
 LEGACY_BOOTSTRAP_PRERELEASE_IMAGE="ghcr.io/xtls/xray-core:26.9.8"
 XRAY_RELEASES_API="https://api.github.com/repos/XTLS/Xray-core/releases"
@@ -113,7 +114,7 @@ Options:
   --endpoint HOST             Client endpoint. Default: detected public IPv4.
   --xray-port PORT            Xray TCP port. Default on first install: 443.
   --reality-target HOST       REALITY target/SNI hostname.
-                              Default on first install: www.microsoft.com.
+                              Default on first install: www.cloudflare.com.
   --xray-image IMAGE          Pin a specific Xray Docker image.
                               Default on first install: ghcr.io/xtls/xray-core:26.3.27.
   --block-ru                  Block Russian IP destinations and .ru/.su/.рф domains.
@@ -455,8 +456,8 @@ log "OPERATING SYSTEM"
 source /etc/os-release
 [[ "${ID:-}" == "ubuntu" ]] || die "This bootstrap currently supports Ubuntu only."
 case "${VERSION_ID:-}" in
-    22.04|24.04) ;;
-    *) die "Unsupported Ubuntu version: ${VERSION_ID:-unknown}. Use Ubuntu 22.04 or 24.04 LTS." ;;
+    24.04|26.04) ;;
+    *) die "Unsupported Ubuntu version: ${VERSION_ID:-unknown}. Use Ubuntu 24.04 or 26.04 LTS." ;;
 esac
 
 echo "Distribution : ${PRETTY_NAME:-Ubuntu}"
@@ -546,17 +547,29 @@ else
     echo "Created user: $VPN_USER"
 fi
 
-usermod --shell /bin/bash "$VPN_USER"
-usermod -aG sudo "$VPN_USER"
-passwd -l "$VPN_USER" >/dev/null 2>&1 || true
+if [[ "$(getent passwd "$VPN_USER" | cut -d: -f7)" != /bin/bash ]]; then
+    usermod --shell /bin/bash "$VPN_USER"
+fi
+if ! id -nG "$VPN_USER" | tr ' ' '\n' | grep -Fxq sudo; then
+    usermod -aG sudo "$VPN_USER"
+fi
+VPN_SHADOW="$(getent shadow "$VPN_USER" | cut -d: -f2)"
+if [[ "$VPN_SHADOW" != '!'* && "$VPN_SHADOW" != '*'* ]]; then
+    passwd -l "$VPN_USER" >/dev/null
+fi
 
 SUDOERS_FILE="/etc/sudoers.d/90-vpn-management-${VPN_USER}"
-SUDOERS_TMP="$(mktemp)"
-printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$VPN_USER" > "$SUDOERS_TMP"
-chmod 0440 "$SUDOERS_TMP"
-visudo -cf "$SUDOERS_TMP" >/dev/null
-install -o root -g root -m 0440 "$SUDOERS_TMP" "$SUDOERS_FILE"
-rm -f "$SUDOERS_TMP"
+SUDOERS_EXPECTED="$VPN_USER ALL=(ALL:ALL) NOPASSWD: ALL"
+if [[ ! -f "$SUDOERS_FILE" ||
+      "$(cat "$SUDOERS_FILE")" != "$SUDOERS_EXPECTED" ||
+      "$(stat -c %a "$SUDOERS_FILE")" != 440 ]]; then
+    SUDOERS_TMP="$(mktemp)"
+    printf '%s\n' "$SUDOERS_EXPECTED" > "$SUDOERS_TMP"
+    chmod 0440 "$SUDOERS_TMP"
+    visudo -cf "$SUDOERS_TMP" >/dev/null
+    install -o root -g root -m 0440 "$SUDOERS_TMP" "$SUDOERS_FILE"
+    rm -f "$SUDOERS_TMP"
+fi
 
 USER_HOME="$(getent passwd "$VPN_USER" | cut -d: -f6)"
 [[ -n "$USER_HOME" && "$USER_HOME" != "/" ]] || die "Invalid home directory for $VPN_USER."
@@ -655,8 +668,15 @@ systemctl start apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
 # ------------------------------------------------------------------------------
 
 log "DOCKER ENGINE"
+DOCKER_PREEXISTING=0
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    DOCKER_PREEXISTING=1
     echo "Functional Docker installation already exists; reusing it."
+elif command -v docker >/dev/null 2>&1; then
+    # Existing AmneziaWG containers may depend on this Docker daemon.
+    # Never uninstall/reinstall Docker while the daemon is unhealthy:
+    # that could destroy the backup VPN's availability and state.
+    die "Docker is installed but unusable. Stop rather than replacing Docker; repair the existing daemon manually and confirm AmneziaWG still works."
 else
     # Remove packages that conflict with Docker CE when a partial/non-working
     # container runtime is already present. Existing Docker data under
@@ -703,50 +723,82 @@ EOF
         docker-compose-plugin
 fi
 
-systemctl enable --now docker
+if [[ "$DOCKER_PREEXISTING" -eq 0 ]]; then
+    systemctl enable --now docker
+fi
 systemctl is-active --quiet docker || die "Docker service is not running."
 docker info >/dev/null
 
 echo "Docker: $(docker --version)"
 if ! docker compose version >/dev/null 2>&1; then
-    die "Docker works, but Compose v2 is missing. Install its plugin before rerunning."
+    # Use Ubuntu's separately packaged Compose plugin when available.
+    # Install only this missing piece.
+    # Installing/upgrading Docker Engine or containerd would endanger the
+    # already-running AmneziaWG backup VPN, so reject such APT plans.
+    if [[ "$DOCKER_PREEXISTING" -eq 1 ]]; then
+        log "INSTALL MISSING DOCKER COMPOSE V2 (NO ENGINE CHANGES)"
+        if ! apt-cache show docker-compose-v2 >/dev/null 2>&1; then
+            die "Compose v2 missing and Ubuntu docker-compose-v2 package unavailable. Enable the appropriate Ubuntu repository, then rerun. Existing Docker not modified."
+        fi
+        wait_for_apt
+        COMPOSE_APT_PLAN="$(apt-get -s --no-install-recommends --no-remove --no-upgrade install docker-compose-v2)" ||
+            die "Cannot safely install Compose v2 from existing APT sources. Existing Docker not modified."
+        if grep -Eq '^(Remv |Inst (docker.io|docker-ce|docker-ce-cli|containerd|containerd.io|runc|podman-docker|docker-compose-plugin)( |:))' <<< "$COMPOSE_APT_PLAN"; then
+            warn "APT planned Docker/containerd changes:"
+            printf '%s\n' "$COMPOSE_APT_PLAN" >&2
+            die "Refusing an APT transaction that could disrupt AmneziaWG."
+        fi
+        echo "Installing missing docker-compose-v2 only; no Docker daemon restart."
+        apt-get "${APT_OPTIONS[@]}" --no-install-recommends --no-remove --no-upgrade install docker-compose-v2
+        docker info >/dev/null || die "Docker stopped responding after Compose install; inspect the existing daemon."
+    else
+        die "Docker installation completed, but Compose v2 is unavailable."
+    fi
 fi
+docker compose version >/dev/null 2>&1 || die "Docker Compose v2 still not available after installation."
 echo "Compose: $(docker compose version)"
 
-# Keep Docker logs bounded and keep containers alive across daemon upgrades when possible.
-DOCKER_DAEMON_JSON="/etc/docker/daemon.json"
-DOCKER_DAEMON_TMP="$(mktemp)"
-if [[ -s "$DOCKER_DAEMON_JSON" ]]; then
-    jq empty "$DOCKER_DAEMON_JSON" || die "$DOCKER_DAEMON_JSON contains invalid JSON."
-    jq '. + {"live-restore": true, "log-driver": "json-file", "log-opts": ((.["log-opts"] // {}) + {"max-size":"10m","max-file":"3"})}' \
-        "$DOCKER_DAEMON_JSON" > "$DOCKER_DAEMON_TMP"
+# Never mutate or restart an already-running Docker daemon: it may host the
+# existing AmneziaWG backup.  Logging defaults and live-restore are
+# host-global and not safe to change during Xray-only provisioning.
+if [[ "$DOCKER_PREEXISTING" -eq 1 ]]; then
+    echo "Pre-existing Docker daemon configuration and running containers preserved."
 else
-    jq -n '{"live-restore": true, "log-driver":"json-file", "log-opts":{"max-size":"10m","max-file":"3"}}' \
-        > "$DOCKER_DAEMON_TMP"
-fi
+    # Keep Docker logs bounded and keep containers alive across daemon upgrades when possible.
+    DOCKER_DAEMON_JSON="/etc/docker/daemon.json"
+    DOCKER_DAEMON_TMP="$(mktemp)"
+    if [[ -s "$DOCKER_DAEMON_JSON" ]]; then
+        jq empty "$DOCKER_DAEMON_JSON" || die "$DOCKER_DAEMON_JSON contains invalid JSON."
+        jq '. + {"live-restore": true, "log-driver": "json-file", "log-opts": ((.["log-opts"] // {}) + {"max-size":"10m","max-file":"3"})}' \
+            "$DOCKER_DAEMON_JSON" > "$DOCKER_DAEMON_TMP"
+    else
+        jq -n '{"live-restore": true, "log-driver":"json-file", "log-opts":{"max-size":"10m","max-file":"3"}}' \
+            > "$DOCKER_DAEMON_TMP"
+    fi
 
-if [[ ! -f "$DOCKER_DAEMON_JSON" ]] || ! cmp -s "$DOCKER_DAEMON_TMP" "$DOCKER_DAEMON_JSON"; then
-    dockerd --validate --config-file "$DOCKER_DAEMON_TMP" >/dev/null
-    DOCKER_CONFIG_BACKUP="$(mktemp)"
-    DOCKER_CONFIG_EXISTED=0
-    if [[ -f "$DOCKER_DAEMON_JSON" ]]; then
-        cp -a "$DOCKER_DAEMON_JSON" "$DOCKER_CONFIG_BACKUP"
-        DOCKER_CONFIG_EXISTED=1
-    fi
-    install -o root -g root -m 0644 "$DOCKER_DAEMON_TMP" "$DOCKER_DAEMON_JSON"
-    if ! systemctl restart docker || ! systemctl is-active --quiet docker; then
-        if [[ "$DOCKER_CONFIG_EXISTED" -eq 1 ]]; then
-            cp -a "$DOCKER_CONFIG_BACKUP" "$DOCKER_DAEMON_JSON"
-        else
-            rm -f "$DOCKER_DAEMON_JSON"
+    if [[ ! -f "$DOCKER_DAEMON_JSON" ]] || ! cmp -s "$DOCKER_DAEMON_TMP" "$DOCKER_DAEMON_JSON"; then
+        dockerd --validate --config-file "$DOCKER_DAEMON_TMP" >/dev/null
+        DOCKER_CONFIG_BACKUP="$(mktemp)"
+        DOCKER_CONFIG_EXISTED=0
+        if [[ -f "$DOCKER_DAEMON_JSON" ]]; then
+            cp -a "$DOCKER_DAEMON_JSON" "$DOCKER_CONFIG_BACKUP"
+            DOCKER_CONFIG_EXISTED=1
         fi
-        systemctl restart docker || warn "Docker recovery failed; inspect journalctl -u docker."
-        rm -f "$DOCKER_CONFIG_BACKUP" "$DOCKER_DAEMON_TMP"
-        die "Docker rejected the new daemon settings; previous configuration restored."
+        install -o root -g root -m 0644 "$DOCKER_DAEMON_TMP" "$DOCKER_DAEMON_JSON"
+        if ! systemctl restart docker || ! systemctl is-active --quiet docker; then
+            if [[ "$DOCKER_CONFIG_EXISTED" -eq 1 ]]; then
+                cp -a "$DOCKER_CONFIG_BACKUP" "$DOCKER_DAEMON_JSON"
+            else
+                rm -f "$DOCKER_DAEMON_JSON"
+            fi
+            systemctl restart docker || warn "Docker recovery failed; inspect journalctl -u docker."
+            rm -f "$DOCKER_CONFIG_BACKUP" "$DOCKER_DAEMON_TMP"
+            die "Docker rejected the new daemon settings; previous configuration restored."
+        fi
+        rm -f "$DOCKER_CONFIG_BACKUP"
     fi
-    rm -f "$DOCKER_CONFIG_BACKUP"
+    rm -f "$DOCKER_DAEMON_TMP"
 fi
-rm -f "$DOCKER_DAEMON_TMP"
 
 # ------------------------------------------------------------------------------
 # Harden SSH
@@ -897,6 +949,7 @@ if [[ -f "$STATE_FILE" ]]; then
     XRAY_IMAGE="$(jq -r '.xray_image' "$STATE_FILE")"
     XRAY_PORT="$(jq -r '.xray_port' "$STATE_FILE")"
     REALITY_TARGET="$(jq -r '.reality_target' "$STATE_FILE")"
+    REALITY_DESTINATION="$(jq -r '.reality_destination // empty' "$STATE_FILE")"
     REALITY_PRIVATE_KEY="$(jq -r '.reality_private_key' "$STATE_FILE")"
     REALITY_PUBLIC_KEY="$(jq -r '.reality_public_key' "$STATE_FILE")"
     ENDPOINT_MODE="$(jq -r '.endpoint_mode // "auto"' "$STATE_FILE")"
@@ -922,7 +975,10 @@ if [[ -f "$STATE_FILE" ]]; then
         fi
     fi
     if [[ -n "$XRAY_PORT_ARG" ]]; then XRAY_PORT="$XRAY_PORT_ARG"; fi
-    if [[ -n "$REALITY_TARGET_ARG" ]]; then REALITY_TARGET="$REALITY_TARGET_ARG"; fi
+    if [[ -n "$REALITY_TARGET_ARG" && "$REALITY_TARGET_ARG" != "$REALITY_TARGET" ]]; then
+        REALITY_TARGET="$REALITY_TARGET_ARG"
+        REALITY_DESTINATION=""
+    fi
     if [[ -n "$BLOCK_RU_ARG" ]]; then BLOCK_RU="$BLOCK_RU_ARG"; fi
     if [[ -n "$ENDPOINT_ARG" ]]; then
         ENDPOINT_MODE="manual"
@@ -962,6 +1018,10 @@ done
 is_valid_hostname_or_ip "$ENDPOINT_HOST" || die "Invalid endpoint host: $ENDPOINT_HOST"
 is_valid_hostname_or_ip "$REALITY_TARGET" || die "Invalid REALITY target: $REALITY_TARGET"
 [[ "$REALITY_TARGET" != *:* ]] || die "REALITY target must be a hostname without a port."
+if [[ -n "$REALITY_DESTINATION" ]]; then
+    is_valid_hostname_or_ip "$REALITY_DESTINATION" && [[ "$REALITY_DESTINATION" != *:* ]] ||
+        die "Invalid REALITY destination in state."
+fi
 [[ "$BLOCK_RU" == "true" || "$BLOCK_RU" == "false" ]] || die "Invalid block_ru state."
 
 STATE_TMP="$(mktemp)"
@@ -969,6 +1029,7 @@ jq -Rn \
     --arg image "$XRAY_IMAGE" \
     --argjson port "$XRAY_PORT" \
     --arg target "$REALITY_TARGET" \
+    --arg destination "$REALITY_DESTINATION" \
     --arg public_key "$REALITY_PUBLIC_KEY" \
     --arg endpoint_mode "$ENDPOINT_MODE" \
     --arg endpoint_host "$ENDPOINT_HOST" \
@@ -988,8 +1049,11 @@ jq -Rn \
         server_ipv4:$server_ipv4,
         server_ipv6:$server_ipv6,
         ipv6_egress_ok:$ipv6_ok
-    }' > "$STATE_TMP" <<< "$REALITY_PRIVATE_KEY"
-install -o root -g root -m 0600 "$STATE_TMP" "$STATE_FILE"
+    } + (if $destination == "" then {} else {reality_destination:$destination} end)' \
+    > "$STATE_TMP" <<< "$REALITY_PRIVATE_KEY"
+if [[ ! -f "$STATE_FILE" ]] || ! cmp -s "$STATE_TMP" "$STATE_FILE"; then
+    install -o root -g root -m 0600 "$STATE_TMP" "$STATE_FILE"
+fi
 rm -f "$STATE_TMP"
 
 # ------------------------------------------------------------------------------
@@ -1004,15 +1068,23 @@ check_xray_version "$XRAY_IMAGE"
 # ------------------------------------------------------------------------------
 
 log "REALITY TARGET CHECK"
-if timeout 12 openssl s_client \
-    -connect "${REALITY_TARGET}:443" \
+# Check the target certificate and HTTP/2 with the X25519 group used by
+# sing-box REALITY. The authenticated client handshake is a separate check.
+TLS_PROBE_OUTPUT=""
+if TLS_PROBE_OUTPUT="$(timeout 12 openssl s_client \
+    -connect "${REALITY_DESTINATION:-$REALITY_TARGET}:443" \
     -servername "$REALITY_TARGET" \
-    -tls1_3 \
-    -brief </dev/null 2>&1 | grep -F 'TLSv1.3' >/dev/null; then
-    echo "REALITY target supports TLS 1.3: $REALITY_TARGET"
+    -tls1_3 -groups X25519 -alpn h2 \
+    -verify_hostname "$REALITY_TARGET" \
+    -verify_return_error </dev/null 2>&1)" && \
+    grep -Fq 'ALPN protocol: h2' <<< "$TLS_PROBE_OUTPUT"; then
+    echo "REALITY target TLS 1.3 over X25519, certificate hostname and HTTP/2: OK"
 else
-    die "REALITY target failed the TLS 1.3 check: $REALITY_TARGET. Use --reality-target HOST."
+    warn "REALITY target diagnostic:"
+    printf '%s\n' "$TLS_PROBE_OUTPUT" | tail -n 12 >&2
+    die "REALITY target TLS 1.3/certificate/HTTP2 check failed: $REALITY_TARGET"
 fi
+unset TLS_PROBE_OUTPUT
 
 # ------------------------------------------------------------------------------
 # Install renderer and management command
@@ -1045,8 +1117,6 @@ XRAY_IMAGE="$(jq -r '.xray_image' "$STATE_FILE")"
 XRAY_PORT="$(jq -r '.xray_port' "$STATE_FILE")"
 REALITY_TARGET="$(jq -r '.reality_target' "$STATE_FILE")"
 BLOCK_RU="$(jq -r '.block_ru' "$STATE_FILE")"
-IPV6_OK="$(jq -r '.ipv6_egress_ok' "$STATE_FILE")"
-
 # Keep the Xray process on an unprivileged container port. Docker publishes
 # the configured host port and performs the bridge-network forwarding. Enable
 # IPv6 on the private bridge whenever the host kernel supports IPv6, even if
@@ -1061,11 +1131,10 @@ else
     NETWORK_IPV6_LINE=""
 fi
 
-if [[ "$IPV6_OK" == "true" ]]; then
-    FREEDOM_STRATEGY="UseIPv6v4"
-else
-    FREEDOM_STRATEGY="UseIPv4"
-fi
+# The host's IPv6 probe does not validate Docker bridge IPv6 egress.
+# Until a network-namespace probe is available, prefer reliable IPv4 DNS
+# resolution.  Existing IPv6 literals still use the kernel routing table.
+FREEDOM_STRATEGY="UseIPv4"
 
 # The official Xray image runs as a non-root user by default. Keep the
 # temporary config inside the root-only VPN directory. The config file itself
@@ -1093,12 +1162,12 @@ cleanup_deployment() {
         if [[ "$HAD_COMPOSE" -eq 1 ]]; then
             cp -a "$DEPLOY_BACKUP/compose.yml" "$COMPOSE_FILE"
             # Recreate: a single-file bind mount may still reference the replaced inode.
-            if ! docker compose --project-directory "$VPN_ROOT" -f "$COMPOSE_FILE" up -d --force-recreate --remove-orphans >&2; then
+            if ! docker compose --project-directory "$VPN_ROOT" -f "$COMPOSE_FILE" up -d --force-recreate >&2; then
                 echo "ERROR: automatic deployment recovery failed; check Docker logs." >&2
             fi
         else
             # Only remove the deployment if Compose actually created it for us.
-            docker compose --project-directory "$VPN_ROOT" -f "$COMPOSE_FILE" down --remove-orphans >&2 || true
+            docker compose --project-directory "$VPN_ROOT" -f "$COMPOSE_FILE" down >&2 || true
             rm -f "$COMPOSE_FILE"
         fi
     fi
@@ -1138,7 +1207,7 @@ jq -n \
             security:"reality",
             realitySettings:{
               show:false,
-              target:($target + ":443"),
+              target:(($state[0].reality_destination // $target) + ":443"),
               xver:0,
               serverNames:[$target],
               privateKey:$state[0].reality_private_key,
@@ -1193,21 +1262,18 @@ chmod 0644 "$CONFIG_TMP"
 
 # Validate the new configuration before replacing the live one.
 # Keep Xray's diagnostic output so a configuration failure is actionable.
-docker pull "$XRAY_IMAGE" >/dev/null
-
-if docker run --rm \
-    --network none \
-    -v "$CONFIG_TMP:/etc/xray/config.json:ro" \
-    "$XRAY_IMAGE" \
-    run -test -config /etc/xray/config.json >"$VALIDATION_LOG" 2>&1; then
-    :
+# No-op on reruns: do not pull images, recreate containers, or touch bind
+# mounts when the desired configuration is identical and Xray is healthy.
+# Force a deploy only if the image/config/compose changed or service is down.
+if [[ -f "$XRAY_DIR/config.json" && -f "$COMPOSE_FILE" ]] &&
+   cmp -s "$CONFIG_TMP" "$XRAY_DIR/config.json" &&
+   [[ "$(docker inspect -f '{{.Config.Image}} {{.State.Running}}' "$XRAY_CONTAINER" 2>/dev/null || true)" == "$XRAY_IMAGE true" ]] &&
+   nc -4 -z -w 2 127.0.0.1 "$XRAY_PORT" >/dev/null 2>&1; then
+    # Compose content is generated later; avoid an early exit until it, too,
+    # is compared with the previously applied desired state.
+    CONFIG_UNCHANGED=1
 else
-    rc=$?
-    echo "ERROR: Xray configuration validation failed (exit code $rc)." >&2
-    echo "----- Xray validation output -----" >&2
-    cat "$VALIDATION_LOG" >&2
-    echo "----------------------------------" >&2
-    exit "$rc"
+    CONFIG_UNCHANGED=0
 fi
 
 # Use the normal Docker bridge model. The official Xray image remains non-root
@@ -1223,6 +1289,9 @@ services:
     read_only: true
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
     ports:
       - "${XRAY_PORT}:${XRAY_CONTAINER_PORT}/tcp"
     networks:
@@ -1246,10 +1315,40 @@ chmod 0600 "$COMPOSE_TMP"
 cd "$VPN_ROOT"
 # Relative volume paths are resolved against VPN_ROOT even for the candidate file.
 docker compose --project-directory "$VPN_ROOT" -f "$COMPOSE_TMP" config -q
+if [[ "$CONFIG_UNCHANGED" -eq 1 ]] &&
+   cmp -s "$COMPOSE_TMP" "$COMPOSE_FILE"; then
+    echo "Xray configuration unchanged and container healthy; skipping recreation."
+    exit 0
+fi
+
+# Xray validation errors can include the value of a malformed credential.
+redact_xray_diagnostics() {
+    jq -Rr --slurpfile config "$CONFIG_TMP" '
+        [$config[0].inbounds[] |
+            .settings.clients[].id, .streamSettings.realitySettings.privateKey,
+            .streamSettings.realitySettings.shortIds[] |
+            strings | select(length > 0)] as $credentials |
+        if contains("vless://") then "[redacted VLESS URI]"
+        else reduce $credentials[] as $value (. ; split($value) | join("[redacted]"))
+        end
+    '
+}
+
+docker pull "$XRAY_IMAGE" >/dev/null
+if docker run --rm --network none \
+    -v "$CONFIG_TMP:/etc/xray/config.json:ro" "$XRAY_IMAGE" \
+    run -test -config /etc/xray/config.json >"$VALIDATION_LOG" 2>&1; then
+    :
+else
+    rc=$?
+    echo "ERROR: Xray configuration validation failed (exit code $rc)." >&2
+    redact_xray_diagnostics < "$VALIDATION_LOG" >&2 || true
+    exit "$rc"
+fi
 DEPLOY_PENDING=1
 install -o root -g root -m 0644 "$CONFIG_TMP" "$XRAY_DIR/config.json"
 install -o root -g root -m 0600 "$COMPOSE_TMP" "$COMPOSE_FILE"
-docker compose --project-directory "$VPN_ROOT" -f "$COMPOSE_FILE" up -d --force-recreate --remove-orphans
+docker compose --project-directory "$VPN_ROOT" -f "$COMPOSE_FILE" up -d --force-recreate
 
 for _ in $(seq 1 20); do
     if [[ "$(docker inspect -f '{{.State.Running}}' "$XRAY_CONTAINER" 2>/dev/null || true)" == "true" ]] && \
@@ -1265,7 +1364,7 @@ for _ in $(seq 1 20); do
 done
 
 echo "ERROR: Xray did not become ready through published host TCP/$XRAY_PORT." >&2
-docker logs --tail 100 "$XRAY_CONTAINER" >&2 || true
+docker logs --tail 100 "$XRAY_CONTAINER" 2>&1 | redact_xray_diagnostics >&2 || true
 exit 1
 RENDER
 chmod 0700 /usr/local/libexec/vpn-render-xray
@@ -1328,11 +1427,8 @@ show_user() {
     echo "Primary link:"
     build_link "$name" "$uuid" "$sid" "$ENDPOINT_HOST"
 
-    if [[ "$IPV6_OK" == "true" && -n "$SERVER_IPV6" && "$ENDPOINT_HOST" != "$SERVER_IPV6" ]]; then
-        echo
-        echo "Direct IPv6 link:"
-        build_link "${name}-IPv6" "$uuid" "$sid" "$SERVER_IPV6"
-    fi
+    # Do not advertise a direct IPv6 endpoint merely from host outbound
+    # connectivity. The external Docker-published port may not be reachable.
 }
 
 add_user() {
@@ -1523,7 +1619,6 @@ STATE_TRANSACTION=0
 
 # Verify the Docker-published host port over IPv4.
 if ! nc -4 -z -w 2 127.0.0.1 "$XRAY_PORT"; then
-    docker logs --tail 100 "$XRAY_CONTAINER" || true
     die "Xray container is running but Docker is not forwarding IPv4 TCP/$XRAY_PORT to Xray."
 fi
 
